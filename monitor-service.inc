@@ -4,6 +4,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <csignal>
@@ -12,6 +14,7 @@
 #include <exception>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 static volatile std::sig_atomic_t interrupted = 0;
 
@@ -48,6 +51,7 @@ struct SharedState {
     json status = {
         {"status", "starting"},
         {"speed_mbps", nullptr},
+        {"video_id", nullptr},
         {"low_count", 0},
         {"error_count", 0},
         {"checked_at", nullptr},
@@ -59,18 +63,65 @@ struct WorkerSettings {
     unsigned interval;
     double low_mbps;
     long timeout_seconds;
+    unsigned fetch_attempts;
 };
 
 static void worker(
     SharedState& shared,
     const json& config,
-    const std::string& video_id,
+    const std::vector<std::string>& video_ids,
     const WorkerSettings& settings
 ) {
+    static constexpr auto RETRY_DELAY = std::chrono::milliseconds(250);
+    static constexpr auto RETRY_BUDGET = std::chrono::seconds(30);
+    std::size_t preferred = 0;
+
     while (true) {
         try {
-            const std::string visitor = get_visitor(video_id);
-            const std::string video_url = get_video_url(config, visitor);
+            std::string used_video_id;
+            std::string video_url;
+            std::string last_retry_error;
+            const auto retry_deadline =
+                std::chrono::steady_clock::now() + RETRY_BUDGET;
+
+            for (unsigned attempt = 1;
+                 attempt <= settings.fetch_attempts;
+                 ++attempt) {
+                const std::size_t index =
+                    (preferred + attempt - 1) % video_ids.size();
+                const std::string& candidate = video_ids[index];
+
+                try {
+                    const std::string visitor = get_visitor(candidate);
+                    video_url = get_video_url(config, visitor, candidate);
+                    used_video_id = candidate;
+                    preferred = index;
+                    break;
+                } catch (const RetryableError& e) {
+                    last_retry_error = e.what();
+                    std::cerr << "Попытка " << attempt << "/"
+                              << settings.fetch_attempts << " ("
+                              << candidate << "): " << e.what()
+                              << std::endl;
+                }
+
+                if (attempt == settings.fetch_attempts ||
+                    interrupted ||
+                    std::chrono::steady_clock::now() >= retry_deadline) {
+                    break;
+                }
+
+                std::this_thread::sleep_for(RETRY_DELAY);
+            }
+
+            if (video_url.empty()) {
+                throw std::runtime_error(
+                    "Не удалось получить ссылку (попыток: " +
+                    std::to_string(settings.fetch_attempts) +
+                    "): " + last_retry_error
+                );
+            }
+
             const json measurement = measure_speed(video_url, settings.timeout_seconds);
             const double speed = measurement.at("speed_mbps").get<double>();
 
@@ -82,6 +133,7 @@ static void worker(
 
                 shared.status["status"] = "ok";
                 shared.status["speed_mbps"] = speed;
+                shared.status["video_id"] = used_video_id;
                 shared.status["low_count"] =
                     speed < settings.low_mbps ? previous_low + 1 : 0;
                 shared.status["error_count"] = 0;
@@ -113,6 +165,7 @@ static void worker(
 
                 shared.status["status"] = "error";
                 shared.status["speed_mbps"] = nullptr;
+                shared.status["video_id"] = nullptr;
                 shared.status["low_count"] = 0;
                 shared.status["error_count"] = previous_errors + 1;
                 shared.status["checked_at"] = timestamp_utc();
@@ -279,6 +332,53 @@ static std::string parse_video_input(const std::string& input) {
     return id;
 }
 
+static std::vector<std::string> parse_video_list(
+    const std::string& input, const char* variable_name
+) {
+    std::vector<std::string> ids;
+    std::size_t position = 0;
+
+    while (position < input.size()) {
+        const auto start = input.find_first_not_of(
+            " \t\r\n,;", position
+        );
+
+        if (start == std::string::npos) break;
+
+        const auto end = input.find_first_of(" \t\r\n,;", start);
+        const std::string token = input.substr(
+            start,
+            end == std::string::npos
+                ? std::string::npos
+                : end - start
+        );
+
+        try {
+            const std::string id = parse_video_input(token);
+
+            if (std::find(ids.begin(), ids.end(), id) == ids.end()) {
+                ids.push_back(id);
+            }
+        } catch (const std::exception& e) {
+            throw std::runtime_error(
+                std::string(variable_name) + ": " + e.what()
+            );
+        }
+
+        if (end == std::string::npos) break;
+        position = end + 1;
+    }
+
+    if (ids.empty()) {
+        throw std::runtime_error(
+            std::string(variable_name) +
+            ": не задано ни одного видео"
+        );
+    }
+
+    return ids;
+}
+
 #include "visionos-client.inc"
 
 int main() try {
@@ -302,6 +402,7 @@ int main() try {
 
     double low_mbps = 2.5;
     long timeout_seconds = 20;
+    unsigned fetch_attempts = 10;
 
     try {
         if (const char* value = std::getenv("YTM_LOW_MBPS")) {
@@ -328,16 +429,31 @@ int main() try {
                 throw std::invalid_argument("YTM_TIMEOUT_SECONDS");
             }
         }
+
+        if (const char* value = std::getenv("YTM_FETCH_ATTEMPTS")) {
+            std::string input(value);
+            std::size_t parsed = 0;
+            const unsigned long attempts = std::stoul(input, &parsed);
+
+            if (parsed != input.size() ||
+                attempts < 1 ||
+                attempts > 50) {
+                throw std::invalid_argument("YTM_FETCH_ATTEMPTS");
+            }
+
+            fetch_attempts = static_cast<unsigned>(attempts);
+        }
     } catch (const std::exception&) {
         std::cerr
             << "Проверь параметры: YTM_LOW_MBPS — число от 0 до 10000 "
             << "(не включая 0), YTM_TIMEOUT_SECONDS — целое число "
-            << "от 1 до 3600\n";
+            << "от 1 до 3600, YTM_FETCH_ATTEMPTS — целое число "
+            << "от 1 до 50\n";
         return 1;
     }
 
     json config;
-    std::string video_id;
+    std::vector<std::string> video_ids;
 
     try {
         config = json::parse(VISIONOS_CONFIG);
@@ -349,14 +465,42 @@ int main() try {
             );
         }
 
-        video_id = parse_video_input(value);
-        config.at("body")["videoId"] = video_id;
+        video_ids = parse_video_list(value, "YTM_VIDEO_URL");
 
-        std::cout << "Видео: " << video_id << std::endl;
+        static constexpr const char* DEFAULT_FALLBACK_VIDEOS[] = {
+            "dQw4w9WgXcQ",
+            "jNQXAC9IVRw",
+            "aqz-KE-bpKQ",
+        };
 
-        if (!valid_video_id(video_id)) {
-            throw std::runtime_error("Некорректный ID видео");
+        if (const char* fallback =
+                std::getenv("YTM_FALLBACK_VIDEOS")) {
+            if (*fallback) {
+                for (const auto& id : parse_video_list(
+                         fallback, "YTM_FALLBACK_VIDEOS"
+                     )) {
+                    if (std::find(
+                            video_ids.begin(), video_ids.end(), id
+                        ) == video_ids.end()) {
+                        video_ids.push_back(id);
+                    }
+                }
+            }
+        } else {
+            for (const char* id : DEFAULT_FALLBACK_VIDEOS) {
+                if (std::find(
+                        video_ids.begin(), video_ids.end(), id
+                    ) == video_ids.end()) {
+                    video_ids.push_back(id);
+                }
+            }
         }
+
+        std::cout << "Видео:";
+        for (const auto& id : video_ids) {
+            std::cout << " " << id;
+        }
+        std::cout << std::endl;
     } catch (const std::exception& e) {
         std::cerr << "Ошибка конфигурации: " << e.what() << "\n";
         return 1;
@@ -403,16 +547,22 @@ int main() try {
     }
 
     SharedState shared;
-    const WorkerSettings settings{interval, low_mbps, timeout_seconds};
+    const WorkerSettings settings{
+        interval,
+        low_mbps,
+        timeout_seconds,
+        fetch_attempts
+    };
 
     std::thread check_thread(worker, std::ref(shared),
-                             std::cref(config), std::cref(video_id),
+                             std::cref(config), std::cref(video_ids),
                              std::cref(settings));
 
     std::cout << "HTTP: http://127.0.0.1:8000/status\n"
               << "Интервал: " << interval << " с\n"
               << "Порог: " << low_mbps << " Мбит/с\n"
-              << "Таймаут загрузки: " << timeout_seconds << " с"
+              << "Таймаут загрузки: " << timeout_seconds << " с\n"
+              << "Попыток получения ссылки: " << fetch_attempts
               << std::endl;
 
     std::exception_ptr loop_error;

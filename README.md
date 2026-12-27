@@ -12,9 +12,17 @@
 > измениться, поэтому работоспособность не гарантируется постоянно или
 > для любого видео.
 
+> **Бот-проверка YouTube (с 2026-12).** YouTube всё чаще отвечает
+> `LOGIN_REQUIRED` / «Sign in to confirm you're not a bot» на анонимные
+> запросы к player API (и это может зависеть от видео, IP и клиента).
+> Сервис делает несколько попыток со свежим Visitor ID и перебирает
+> резервные видео (см. `YTM_FETCH_ATTEMPTS`, `YTM_FALLBACK_VIDEOS`).
+
 ## Возможности
 
 - Задание видео через переменную окружения.
+- Несколько видео и автоматический резерв при бот-проверке YouTube.
+- Повторные попытки получения ссылки со свежим Visitor ID.
 - Периодическая проверка скорости.
 - Настраиваемые порог низкой скорости и таймаут загрузки.
 - HTTP API для Home Assistant.
@@ -42,12 +50,16 @@
 При запуске сервис:
 
 1. Читает настройки из переменных окружения.
-2. Получает страницу указанного видео и свежий Visitor ID.
-3. Запрашивает доступные форматы видео через API YouTube.
+2. Получает страницу видео и свежий Visitor ID.
+3. Запрашивает доступные форматы через API YouTube.
 4. Выбирает прямой видеоформат разрешением до 1080p.
-5. Загружает до 5 МБ видео и вычисляет скорость.
-6. Публикует результат на HTTP-адресе `/status`.
-7. Ждёт заданный интервал и повторяет проверку.
+5. При `LOGIN_REQUIRED` / `UNPLAYABLE` / отсутствии прямой ссылки
+   повторяет шаги 2–4 (до `YTM_FETCH_ATTEMPTS` попыток, с небольшим
+   интервалом), чередуя выбранные и резервные видео; последнее рабочее
+   видео запоминается и пробуется первым в следующем цикле.
+6. Загружает до 5 МБ видео и вычисляет скорость.
+7. Публикует результат на HTTP-адресе `/status`.
+8. Ждёт заданный интервал и повторяет проверку.
 
 Первая проверка запускается сразу. Следующая начинается через заданный
 интервал **после завершения предыдущей**.
@@ -60,7 +72,9 @@
 
 | Переменная | Обязательна | По умолчанию | Описание |
 |---|---:|---:|---|
-| `YTM_VIDEO_URL` | Да | — | Ссылка на видео или его ID |
+| `YTM_VIDEO_URL` | Да | — | Ссылка на видео или ID; можно несколько через запятую/пробел/`;` |
+| `YTM_FALLBACK_VIDEOS` | Нет | встроенный список | Резервные видео при бот-проверке; пустое значение отключает резерв |
+| `YTM_FETCH_ATTEMPTS` | Нет | `10` | Сколько раз пробовать получить ссылку (1–50) |
 | `YTM_INTERVAL` | Нет | `3600` | Пауза между проверками, секунд |
 | `YTM_LOW_MBPS` | Нет | `2.5` | Порог низкой скорости, Мбит/с |
 | `YTM_TIMEOUT_SECONDS` | Нет | `20` | Таймаут загрузки видео, секунд |
@@ -70,14 +84,38 @@
 Поддерживаются:
 
 ```text
-https://www.youtube.com/watch?v=jmRI3Ew4BvA
-https://youtu.be/jmRI3Ew4BvA
-jmRI3Ew4BvA
+https://www.youtube.com/watch?v=dQw4w9WgXcQ
+https://youtu.be/dQw4w9WgXcQ
+dQw4w9WgXcQ
 ```
 
-Выбирайте открытое видео, доступное без авторизации. Если видео удалено,
-недоступно в регионе или YouTube требует дополнительной проверки, сервис
-может вернуть ошибку.
+Можно перечислить несколько видео через запятую, пробел или `;` — они
+пробуются по очереди. Выбирайте открытые видео, доступные без авторизации.
+Если видео удалено, недоступно в регионе или YouTube требует
+дополнительной проверки, сервис попробует следующее видео и/или повторит
+запрос. Если все попытки исчерпаны, вернётся `status: "error"`.
+
+### `YTM_FALLBACK_VIDEOS`
+
+Список резервных видео (в том же формате, что `YTM_VIDEO_URL`). Они
+добавляются к списку после основных и пробуются, если основное видео
+не отдаёт прямую ссылку. По умолчанию используется встроенный короткий
+список стабильных публичных видео. Чтобы отключить резерв, задайте пустое
+значение:
+
+```text
+YTM_FALLBACK_VIDEOS=""
+```
+
+### `YTM_FETCH_ATTEMPTS`
+
+Максимальное число попыток получить прямую ссылку за один цикл.
+Допустимый диапазон: от `1` до `50`, по умолчанию `10`.
+
+Повторяются только быстрые ответы player API вида `LOGIN_REQUIRED`
+(бот-проверка), `UNPLAYABLE`/`ERROR` и «прямая ссылка не найдена».
+Сетевые ошибки/таймауты не повторяются, чтобы не зависать надолго при
+недоступном туннеле. На попытки также действует общий лимит 30 секунд.
 
 ### `YTM_INTERVAL`
 
@@ -145,7 +183,7 @@ g++ -std=c++17 -O2 -Wall -Wextra -pthread \
 Запуск:
 
 ```bash
-YTM_VIDEO_URL="https://www.youtube.com/watch?v=jmRI3Ew4BvA" \
+YTM_VIDEO_URL="https://www.youtube.com/watch?v=dQw4w9WgXcQ" \
 YTM_INTERVAL=3600 \
 YTM_LOW_MBPS=2.5 \
 YTM_TIMEOUT_SECONDS=20 \
@@ -155,7 +193,7 @@ YTM_TIMEOUT_SECONDS=20 \
 Для короткого локального теста можно временно уменьшить интервал:
 
 ```bash
-YTM_VIDEO_URL="jmRI3Ew4BvA" \
+YTM_VIDEO_URL="dQw4w9WgXcQ" \
 YTM_INTERVAL=30 \
 ./youtube-monitor-cpp
 ```
@@ -184,6 +222,7 @@ curl -sS http://127.0.0.1:8000/status | python -m json.tool
 {
   "status": "ok",
   "speed_mbps": 42.2,
+  "video_id": "dQw4w9WgXcQ",
   "low_count": 0,
   "error_count": 0,
   "checked_at": "2026-11-07T01:36:55Z",
@@ -199,6 +238,7 @@ curl -sS http://127.0.0.1:8000/status | python -m json.tool
 |---|---|
 | `status` | `starting`, `ok` или `error` |
 | `speed_mbps` | Скорость последней успешной проверки; при ошибке — `null` |
+| `video_id` | Видео, с которого реально измерялась скорость (основное или резервное); при ошибке — `null` |
 | `low_count` | Количество последовательных успешных проверок ниже порога |
 | `error_count` | Количество последовательных ошибок проверки |
 | `checked_at` | Время завершения последней проверки в UTC |
@@ -233,7 +273,7 @@ HTTP-сервис может продолжать отвечать послед�
 ```bash
 podman build \
   --platform linux/amd64 \
-  -t youtube-monitor:0.1.1-amd64 .
+  -t youtube-monitor:0.1.3-amd64 .
 ```
 
 Запуск:
@@ -242,25 +282,31 @@ podman build \
 podman run -d --rm \
   --name youtube-monitor-test \
   -p 127.0.0.1:18000:8000 \
-  -e YTM_VIDEO_URL="https://www.youtube.com/watch?v=jmRI3Ew4BvA" \
+  -e YTM_VIDEO_URL="https://www.youtube.com/watch?v=dQw4w9WgXcQ" \
   -e YTM_INTERVAL=3600 \
   -e YTM_LOW_MBPS=2.5 \
   -e YTM_TIMEOUT_SECONDS=20 \
-  localhost/youtube-monitor:0.1.1-amd64
+  localhost/youtube-monitor:0.1.3-amd64
+```
+
 Проверка:
 
 ```bash
 curl -sS http://127.0.0.1:18000/status | python -m json.tool
+```
 
 Журнал и текущий расход памяти:
 
 ```bash
 podman logs youtube-monitor-test
 podman stats --no-stream youtube-monitor-test
+```
+
 Остановка:
 
 ```bash
 podman stop youtube-monitor-test
+```
 
 Контейнер запущен с `--rm`, поэтому после остановки будет удалён.
 Образ при этом останется.
@@ -270,42 +316,39 @@ podman stop youtube-monitor-test
 
 ## Сборка контейнера для arm64
 
+> На этой машине проверено (2026-12-27): `podman build --platform linux/arm64`
+> работает и без sudo, если в binfmt зарегистрирован `qemu-aarch64` с флагом
+> `F` (интерпретатор `/usr/bin/qemu-aarch64-static`). Если возникает
+> `Exec format error` — выполнить те же команды через `sudo podman`
+> (rootful).
+
 ```bash
 podman build \
   --platform linux/arm64 \
-  -t youtube-monitor:0.1.1-arm64 .
+  -t youtube-monitor:0.1.3-arm64 .
 ```
 
 Проверка архитектуры:
 
 ```bash
-podman image inspect localhost/youtube-monitor:0.1.1-arm64 \
+podman image inspect localhost/youtube-monitor:0.1.3-arm64 \
   --format '{{.Os}}/{{.Architecture}}'
 ```
 
-Ожидается:
-
-```text
-linux/arm64
-Если сборка на x86 завершается ошибкой `Exec format error`, можно
-зарегистрировать ARM-эмулятор:
-
-```bash
-sudo podman run --privileged --rm \
-  docker.io/tonistiigi/binfmt --install arm64
-
-Затем повторить сборку. Регистрация эмулятора изменяет настройки ядра хоста
-и может не сохраниться после перезагрузки.
+Ожидается `linux/arm64`.
 
 Сохранение образа для RouterOS:
 
 ```bash
 podman save \
   --format docker-archive \
-  -o youtube-monitor-0.1.1-arm64.tar \
-  localhost/youtube-monitor:0.1.1-arm64
+  -o youtube-monitor-0.1.3-arm64.tar \
+  localhost/youtube-monitor:0.1.3-arm64
+```
+
 ```bash
-ls -lh youtube-monitor-0.1.1-arm64.tar
+ls -lh youtube-monitor-0.1.3-arm64.tar
+```
 
 ## Установка на MikroTik
 
@@ -318,16 +361,19 @@ ls -lh youtube-monitor-0.1.1-arm64.tar
 
 ### 1. Загрузка архива
 
-Загрузите `youtube-monitor-0.1.1-arm64.tar` через WinBox в корень флешки.
+Загрузите `youtube-monitor-0.1.3-arm64.tar` через WinBox в корень флешки.
 
 Проверьте:
 
 ```routeros
 /file/print where name~"youtube-monitor"
+```
+
 Ожидаемый путь к архиву:
 
 ```text
-Storage_4Gb/youtube-monitor-0.1.1-arm64.tar
+Storage_4Gb/youtube-monitor-0.1.3-arm64.tar
+```
 
 Убедитесь, что на флешке достаточно места для архива и распакованного образа.
 
@@ -367,7 +413,7 @@ Storage_4Gb/youtube-monitor-0.1.1-arm64.tar
 /container/envs/add \
     list=youtube-monitor \
     key=YTM_VIDEO_URL \
-    value="https://www.youtube.com/watch?v=jmRI3Ew4BvA"
+    value="https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 ```
 
 ```routeros
@@ -375,11 +421,14 @@ Storage_4Gb/youtube-monitor-0.1.1-arm64.tar
     list=youtube-monitor \
     key=YTM_INTERVAL \
     value=3600
+```
+
 ```routeros
 /container/envs/add \
     list=youtube-monitor \
     key=YTM_LOW_MBPS \
     value=2.5
+```
 
 ```routeros
 /container/envs/add \
@@ -388,6 +437,16 @@ Storage_4Gb/youtube-monitor-0.1.1-arm64.tar
     value=20
 ```
 
+```routeros
+/container/envs/add \
+    list=youtube-monitor \
+    key=YTM_FETCH_ATTEMPTS \
+    value=10
+```
+
+Переменные `YTM_FALLBACK_VIDEOS` можно не задавать — используется встроенный
+список резервных видео.
+
 ### 4. Импорт
 
 В примере указаны DNS-серверы, которые использовались в проверенной ранее
@@ -395,7 +454,7 @@ Storage_4Gb/youtube-monitor-0.1.1-arm64.tar
 
 ```routeros
 /container/add \
-    file=Storage_4Gb/youtube-monitor-0.1.1-arm64.tar \
+    file=Storage_4Gb/youtube-monitor-0.1.3-arm64.tar \
     interface=veth-youtube \
     root-dir=/Storage_4Gb/youtube-monitor \
     envlist=youtube-monitor \
@@ -409,10 +468,13 @@ Storage_4Gb/youtube-monitor-0.1.1-arm64.tar
 
 ```routeros
 /container/print detail where interface=veth-youtube
+```
+
 Когда контейнер будет готов и остановлен, запустите его:
 
 ```routeros
 /container/start [find where interface=veth-youtube]
+```
 
 ### 5. Проверка
 
@@ -422,10 +484,13 @@ Storage_4Gb/youtube-monitor-0.1.1-arm64.tar
 :put ([/tool/fetch \
     url="http://172.22.155.246:8000/status" \
     output=user as-value]->"data")
+```
+
 Параметры контейнера и журнал:
 
 ```routeros
 /container/print detail where interface=veth-youtube
+```
 
 ```routeros
 /log/print where topics~"container"
@@ -456,11 +521,42 @@ Storage_4Gb/youtube-monitor-0.1.1-arm64.tar
 /container/envs/set \
     [find where list="youtube-monitor" and key="YTM_VIDEO_URL"] \
     value="https://www.youtube.com/watch?v=НОВЫЙ_ID"
+```
+
 ```routeros
 /container/start [find where interface=veth-youtube]
+```
 
 Аналогично меняются `YTM_INTERVAL`, `YTM_LOW_MBPS` и
-`YTM_TIMEOUT_SECONDS`. Значения считываются при старте контейнера.
+`YTM_TIMEOUT_SECONDS`, а также `YTM_FETCH_ATTEMPTS` и
+`YTM_FALLBACK_VIDEOS`. В `YTM_VIDEO_URL` можно перечислить несколько
+видео через запятую. Значения считываются при старте контейнера.
+
+### Обновление контейнера
+
+Если контейнер уже установлен, менять veth/env-list не нужно — достаточно
+заменить tar и перезапустить контейнер (env-переменные сохраняются):
+
+```routeros
+/container/print detail where interface=veth-youtube
+/container/stop [find where interface=veth-youtube]
+```
+
+Загрузите новый `youtube-monitor-0.1.3-arm64.tar` на флешку и обновите
+ссылку на файл (значение `file=` должно совпадать с тем, как оно было
+задано при импорте — с префиксом `Storage_4Gb/` или без него):
+
+```routeros
+/container/set [find where interface=veth-youtube] \
+    file=Storage_4Gb/youtube-monitor-0.1.3-arm64.tar
+/container/start [find where interface=veth-youtube]
+```
+
+Проверьте `/status`: появилось поле `video_id`, а `detail` не содержит
+`LOGIN_REQUIRED`. Если в env осталось только старое видео (например,
+`jmRI3Ew4BvA`), оно может отдавать `LOGIN_REQUIRED` на первой попытке —
+сервис сам перейдёт на резервное видео; при желании обновите
+`YTM_VIDEO_URL` командой выше.
 
 ## Home Assistant
 
@@ -477,6 +573,7 @@ rest:
         value_template: "{{ value_json.status }}"
         json_attributes:
           - speed_mbps
+          - video_id
           - low_count
           - error_count
           - checked_at
@@ -502,11 +599,15 @@ rest:
 ## Известные ограничения
 
 1. API YouTube и параметры клиента могут измениться.
-2. Некоторые видео могут быть недоступны без авторизации.
-3. Таймаут загрузки сейчас считается ошибкой, а не низкой скоростью.
-4. Проверка одного видео и одного CDN-сервера не гарантирует одинаковую
+2. YouTube может включать бот-проверку (`LOGIN_REQUIRED`) для анонимных
+   запросов — выборочно по IP, клиенту и видео. Повторы и резервные видео
+   снижают вероятность ошибки, но не гарантируют успех: если все попытки
+   исчерпаны, сервис вернёт `status: "error"` и увеличит `error_count`.
+3. Некоторые видео могут быть недоступны без авторизации или удалены.
+4. Таймаут загрузки сейчас считается ошибкой, а не низкой скоростью.
+5. Проверка одного видео и одного CDN-сервера не гарантирует одинаковую
    скорость на других устройствах.
-5. Счётчики сбрасываются при перезапуске процесса.
-6. HTTP API не защищён авторизацией.
-7. Если рабочий поток зависнет, HTTP API может показывать старый результат.
-8. Сетевой маршрут через туннель зависит от конфигурации роутера.
+6. Счётчики сбрасываются при перезапуске процесса.
+7. HTTP API не защищён авторизацией.
+8. Если рабочий поток зависнет, HTTP API может показывать старый результат.
+9. Сетевой маршрут через туннель зависит от конфигурации роутера.

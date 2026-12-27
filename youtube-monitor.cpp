@@ -12,6 +12,10 @@
 
 using json = nlohmann::json;
 
+struct RetryableError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 constexpr std::size_t TEXT_LIMIT = std::size_t{8} * 1024 * 1024;
 constexpr std::size_t VIDEO_LIMIT = 5'000'000;
 
@@ -179,7 +183,7 @@ std::string extract_visitor(const std::string& html) {
         }
     }
 
-    throw std::runtime_error("Visitor ID на странице не найден");
+    throw RetryableError("Visitor ID на странице не найден");
 }
 
 std::string get_visitor(const std::string& video_id) {
@@ -228,10 +232,15 @@ std::string get_visitor(const std::string& video_id) {
 }
 
 std::string get_video_url(
-    const json& config, const std::string& visitor
+    const json& config,
+    const std::string& visitor,
+    const std::string& video_id
 ) {
-    const std::string endpoint = config.at("url").get<std::string>();
-    const std::string body = config.at("body").dump();
+    json request = config;
+    request.at("body")["videoId"] = video_id;
+
+    const std::string endpoint = request.at("url").get<std::string>();
+    const std::string body = request.at("body").dump();
 
     if (endpoint.rfind("https://www.youtube.com/", 0) != 0) {
         throw std::runtime_error("Неожиданный адрес API в конфигурации");
@@ -242,8 +251,8 @@ std::string get_video_url(
     TextBuffer response;
     HeadersPtr headers;
 
-    for (auto it = config.at("headers").begin();
-         it != config.at("headers").end(); ++it) {
+    for (auto it = request.at("headers").begin();
+         it != request.at("headers").end(); ++it) {
         if (!it.value().is_string()) continue;
 
         std::string lower = it.key();
@@ -310,7 +319,7 @@ std::string get_video_url(
     const auto status = player.value("playabilityStatus", json::object());
 
     if (status.value("status", "") != "OK") {
-        throw std::runtime_error(
+        throw RetryableError(
             "Видео: " + status.value("status", "UNKNOWN") +
             ", " + status.value("reason", "причина не указана")
         );
@@ -357,7 +366,7 @@ std::string get_video_url(
     }
 
     if (selected_url.empty()) {
-        throw std::runtime_error("Прямая ссылка на видео не найдена");
+        throw RetryableError("Прямая ссылка на видео не найдена");
     }
 
     std::cout << "Выбран формат: " << selected_height << "p\n";

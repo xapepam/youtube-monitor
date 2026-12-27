@@ -534,29 +534,72 @@ Storage_4Gb/youtube-monitor-0.1.3-arm64.tar
 
 ### Обновление контейнера
 
-Если контейнер уже установлен, менять veth/env-list не нужно — достаточно
-заменить tar и перезапустить контейнер (env-переменные сохраняются):
+На живом роутере (проверено 2026-12-27) контейнер называется с версией,
+а `root-dir` и `tag`/`image-id` привязаны к версии. Простой
+`/container/set file=...` на старом контейнере **не подхватывает новый
+образ** (остаётся старый бинарник из старого `root-dir`). Нужно
+пересоздать контейнер с новым `file=`, `name=` и `root-dir=`.
+
+1. Проверьте точное имя tar-файла в Files (на этом роутере он лежит в
+   подпапке, а не в корне `Storage_4Gb`):
+
+```routeros
+/file/print where name~"youtube-monitor"
+# пример: Storage_4Gb/youtube-monitor/youtube-monitor-0.1.3-arm64.tar
+```
+
+2. Остановите и удалите старый контейнер **по точному имени** (остановка
+   асинхронная — дождитесь флага `S` в `/container/print`):
 
 ```routeros
 /container/print detail where interface=veth-youtube
-/container/stop [find where interface=veth-youtube]
+/container/stop [find name="youtube-monitor-0.1.2-arm64"]
+/container/print where interface=veth-youtube
+# дождаться S у старого, затем:
+/container/remove [find name="youtube-monitor-0.1.2-arm64"]
 ```
 
-Загрузите новый `youtube-monitor-0.1.3-arm64.tar` на флешку и обновите
-ссылку на файл (значение `file=` должно совпадать с тем, как оно было
-задано при импорте — с префиксом `Storage_4Gb/` или без него):
+3. Добавьте новый контейнер с новым `root-dir` и `name` (env-list
+   `youtube-monitor`, `veth-youtube`, DNS и лимиты памяти сохраняются):
 
 ```routeros
-/container/set [find where interface=veth-youtube] \
-    file=Storage_4Gb/youtube-monitor-0.1.3-arm64.tar
-/container/start [find where interface=veth-youtube]
+/container/add \
+    file=Storage_4Gb/youtube-monitor/youtube-monitor-0.1.3-arm64.tar \
+    interface=veth-youtube \
+    envlists=youtube-monitor \
+    root-dir=/Storage_4Gb/youtube-monitor/youtube-monitor-0.1.3 \
+    dns=95.167.167.95,95.167.167.96,77.88.8.8,77.88.8.1 \
+    hostname=youtube-monitor \
+    name=youtube-monitor-0.1.3-arm64 \
+    memory-high=96MiB memory-max=128MiB \
+    logging=yes start-on-boot=yes
 ```
 
-Проверьте `/status`: появилось поле `video_id`, а `detail` не содержит
-`LOGIN_REQUIRED`. Если в env осталось только старое видео (например,
-`jmRI3Ew4BvA`), оно может отдавать `LOGIN_REQUIRED` на первой попытке —
-сервис сам перейдёт на резервное видео; при желании обновите
-`YTM_VIDEO_URL` командой выше.
+4. Дождитесь окончания распаковки (`tag`/`image-id` заполнятся, `default-cmd`
+   станет `/app/youtube-monitor`) и запустите **по имени**:
+
+```routeros
+/container/print detail where name~"youtube-monitor"
+/container/start [find name="youtube-monitor-0.1.3-arm64"]
+/container/print detail where name~"youtube-monitor"
+```
+
+⚠️ Не используйте `[find where interface=veth-youtube]` для `start`/`remove`,
+пока в списке два контейнера: команда затронет оба (второй упадёт с
+`exited with status 1` из-за занятого veth). После успешного обновления
+старый каталог `/Storage_4Gb/youtube-monitor/youtube-monitor-0.1.2` можно
+удалить вручную.
+
+5. Проверьте `/status`:
+
+```bash
+curl -sS http://172.22.155.246:8000/status | python3 -m json.tool
+```
+
+Должно появиться поле `video_id` (`dQw4w9WgXcQ` и т.п.), `status=ok`. Если
+в env осталось только старое видео (`jmRI3Ew4BvA`), оно может отдавать
+`LOGIN_REQUIRED` на первой попытке — сервис сам перейдёт на резервное
+видео; при желании обновите `YTM_VIDEO_URL` командой выше.
 
 ## Home Assistant
 

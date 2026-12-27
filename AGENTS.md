@@ -182,29 +182,66 @@ podman save --format docker-archive \
 ## 7. Развёртывание на роутере (обновление)
 
 Текущий адрес API: `http://172.22.155.246:8000/status` (veth-youtube
-`172.22.155.244/30`, env-list `youtube-monitor`). Контейнер на RouterOS
-именуется по интерфейсу/устройству; точные команды:
+`172.22.155.244/30`, env-list `youtube-monitor`). На 2026-12-27 развёрнут
+`youtube-monitor-0.1.3-arm64` (name/tag/root-dir версионированные,
+`image-id=2d0a4aa56875d850481b7989ccaf3a9318587b037a82ea7e7dc0c8b0b8b009ac`).
+
+**Проверенная процедура обновления (нельзя просто `set file=`):**
 
 ```routeros
-/container/print detail where interface=veth-youtube   # посмотреть текущий file= и envlist
-/container/stop [find where interface=veth-youtube]
-# загрузить youtube-monitor-0.1.3-arm64.tar на флешку (WinBox)
-/container/set [find where interface=veth-youtube] \
-    file=Storage_4Gb/youtube-monitor-0.1.3-arm64.tar
-/container/start [find where interface=veth-youtube]
+/file/print where name~"youtube-monitor"   # точное имя файла!
+/container/print detail where interface=veth-youtube
+/container/stop [find name="youtube-monitor-0.1.2-arm64"]
+# дождаться флага S (остановка асинхронная), затем:
+/container/remove [find name="youtube-monitor-0.1.2-arm64"]
 ```
 
-- Путь в `file=` на этом роутере может храниться без префикса `Storage_4Gb/`
-  — ориентироваться на текущее значение из `/container/print detail`.
-- Env-переменные при обновлении сохраняются; если `YTM_VIDEO_URL` остался
-  `jmRI3Ew4BvA`, сервис сам уйдёт на резервное видео. При желании задать
-  несколько видео/новые переменные — `/container/envs/set ...`, затем
-  перезапуск контейнера.
-- Проверка с LAN/роутера: `curl http://172.22.155.246:8000/status` →
-  `status=ok`, есть `video_id`, `speed_mbps`. Смотреть `/log/print where
+```routeros
+/container/add \
+    file=Storage_4Gb/youtube-monitor/youtube-monitor-0.1.3-arm64.tar \
+    interface=veth-youtube \
+    envlists=youtube-monitor \
+    root-dir=/Storage_4Gb/youtube-monitor/youtube-monitor-0.1.3 \
+    dns=95.167.167.95,95.167.167.96,77.88.8.8,77.88.8.1 \
+    hostname=youtube-monitor \
+    name=youtube-monitor-0.1.3-arm64 \
+    memory-high=96MiB memory-max=128MiB \
+    logging=yes start-on-boot=yes
+
+# дождаться распаковки (tag/image-id/default-cmd заполнятся), затем:
+/container/start [find name="youtube-monitor-0.1.3-arm64"]
+/container/print detail where name~"youtube-monitor"
+```
+
+Грабли обновления (наступили 2026-12-27):
+
+- tar на этом роутере лежит в `Storage_4Gb/youtube-monitor/`, а не в корне
+  `Storage_4Gb`; `file=` должен точно совпадать с путём из `/file/print`
+  (`Storage_4Gb/youtube-monitor/youtube-monitor-0.1.3-arm64.tar`). Ошибочный
+  путь `Storage_4Gb/youtube-monitor-0.1.3-arm64.tar` привёл к тому, что
+  контейнер продолжил работать на старом образе 0.1.2.
+- `/container/set file=...` на старом контейнере не меняет `name`/`tag`/
+  `root-dir`/`image-id` — остаётся старый бинарник из старого root-dir.
+  Обновлять только через остановку/удаление/`container/add` с новым
+  версионным `name` и `root-dir`.
+- `/container/stop` не блокирует выполнение до фактической остановки:
+  `remove` сразу после `stop` даёт `failure: cannot remove running`. Нужно
+  дождаться `S` в `/container/print`.
+- Пока в списке два контейнера, нельзя делать `start`/`remove` по
+  `[find where interface=veth-youtube]` — затронет оба (второй стартует/
+  падает с `exited with status 1`, т.к. veth занят). Только по точному `name=`.
+- Env-переменные и `veth-youtube` при пересоздании не трогаются
+  (env-list `youtube-monitor` отдельный); если `YTM_VIDEO_URL` остался
+  `jmRI3Ew4BvA`, сервис сам уйдёт на резервное видео.
+- Проверка с LAN: `curl http://172.22.155.246:8000/status` → `status=ok`,
+  есть `video_id` (`dQw4w9WgXcQ`), `speed_mbps`. Смотреть `/log/print where
   topics~"container"` при ошибках.
-- После деплоя зафиксировать факт/версию в `../vless-monitor/AGENTS.md`
-  (§10 журнал развёртывания) и при необходимости обновить заметки §4.23.
+- После деплоя фиксировать факт/версию в `../vless-monitor/AGENTS.md`
+  (§10 журнал развёртывания).
+
+- Эмулятор/сборка arm64 и tar — см. §6. Готовый архив 0.1.3:
+  `youtube-monitor-0.1.3-arm64.tar` (sha256
+  `1de954e0cd47bc9312e2be6a8005686dce5b3442a17d4a7256e0820de2e0be78`).
 
 ## 8. Правила правок
 
